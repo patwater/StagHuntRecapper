@@ -1,21 +1,14 @@
-import { Client, GatewayIntentBits, Events, Collection, Interaction, VoiceState, Partials, MessageReaction, PartialMessageReaction, User, PartialUser } from 'discord.js';
+import { Client, GatewayIntentBits, Events, Collection, Interaction, VoiceState } from 'discord.js';
 import { Config, validateConfig } from './config';
 import { setClient } from './client';
 import { recordCommand } from './commands/record';
 import { stopCommand } from './commands/stop';
 import { statusCommand } from './commands/status';
-import { grapevineCommand } from './commands/grapevine';
-import { scheduleCommand } from './commands/schedule';
 import { recordAccessCommand } from './commands/record-access';
 import { setSummaryChannelCommand } from './commands/set-summary-channel';
-import { openrecapperIssueCommand } from './commands/openrecapper-issue';
 import { WorkerManager } from './services/worker-manager';
 import { RecorderPool } from './services/recorder-pool';
-import { testScheduleCommand } from './commands/test-schedule';
-import { startScheduler, stopScheduler } from './services/scheduler';
-import { loadGrapevineConfig, handleReactionAdd } from './services/grapevine-service';
 import { runStartupHealthChecks } from './services/health-check';
-import { startCleanupScheduler } from './services/recording-cleanup';
 
 validateConfig();
 
@@ -36,24 +29,15 @@ const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildVoiceStates,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.GuildMessageReactions,
-    GatewayIntentBits.MessageContent, // privileged: needed to forward message text
   ],
-  // Reactions on older (uncached) messages arrive as partials; enable so we can fetch them.
-  partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
 });
 
 const commands = new Collection<string, any>();
 commands.set(recordCommand.data.name, recordCommand);
 commands.set(stopCommand.data.name, stopCommand);
 commands.set(statusCommand.data.name, statusCommand);
-commands.set(testScheduleCommand.data.name, testScheduleCommand);
-commands.set(grapevineCommand.data.name, grapevineCommand);
-commands.set(scheduleCommand.data.name, scheduleCommand);
 commands.set(recordAccessCommand.data.name, recordAccessCommand);
 commands.set(setSummaryChannelCommand.data.name, setSummaryChannelCommand);
-commands.set(openrecapperIssueCommand.data.name, openrecapperIssueCommand);
 
 setClient(client);
 
@@ -73,18 +57,7 @@ for (const rc of recorderClients) {
 client.once(Events.ClientReady, (c) => {
   console.log(`✅ Logged in as ${c.user.tag}`);
   WorkerManager.getInstance().sweepOrphanSessions();
-  startScheduler();
-  loadGrapevineConfig();
   runStartupHealthChecks(c).catch((err) => console.error('[HealthCheck] Unexpected error:', err));
-  startCleanupScheduler();
-});
-
-client.on(Events.MessageReactionAdd, async (reaction: MessageReaction | PartialMessageReaction, user: User | PartialUser) => {
-  try {
-    await handleReactionAdd(reaction, user);
-  } catch (err) {
-    console.error('[Grapevine] Unhandled error in reaction handler:', err);
-  }
 });
 
 client.on(Events.InteractionCreate, async (interaction: Interaction) => {
@@ -158,9 +131,8 @@ let shuttingDown = false;
 async function gracefulShutdown(signal: NodeJS.Signals): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`[Shutdown] Received ${signal}; stopping scheduler and active recordings before exit`);
+  console.log(`[Shutdown] Received ${signal}; stopping active recordings before exit`);
   try {
-    stopScheduler();
     await WorkerManager.getInstance().stopAllActiveSessions(signal);
     await client.destroy();
     await Promise.allSettled(recorderClients.map((rc) => rc.destroy()));

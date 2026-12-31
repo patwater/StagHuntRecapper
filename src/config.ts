@@ -52,33 +52,14 @@ export const Config = {
   SUMMARY_GROUP_NAME: process.env.SUMMARY_GROUP_NAME || 'study group',
   // Where to email the summary + transcript links after each call (optional).
   SUMMARY_EMAIL_TO: process.env.SUMMARY_EMAIL_TO || '',
-  // Number of days to keep raw audio files (.pcm, .wav) before auto-cleanup.
-  // Transcripts and metadata are always preserved. Default: 7 days.
-  RECORDING_RETENTION_DAYS: parseInt(process.env.RECORDING_RETENTION_DAYS || '7', 10),
   // Minutes of silence (no opus packets from any user) before the bot
   // auto-leaves the voice channel. Generous default (20 min) to accommodate
   // study-group silent reading periods. Set to 0 to disable.
   SILENCE_TIMEOUT_MINUTES: parseInt(process.env.SILENCE_TIMEOUT_MINUTES || '20', 10),
-  // Optional override for where standing-call schedules are persisted.
-  // Defaults to ./data/schedules.json (managed via the /schedule command).
-  SCHEDULES_FILE: process.env.SCHEDULES_FILE || '',
   // Optional override for where per-guild /record grants are persisted.
   // Defaults to ./data/record-permissions.json (managed via /record-access).
   RECORD_PERMISSIONS_FILE: process.env.RECORD_PERMISSIONS_FILE || '',
   SUMMARY_CHANNELS_FILE: process.env.SUMMARY_CHANNELS_FILE || '',
-  // GitHub issue filing via the /openrecapper-issue command (optional). The
-  // command self-disables when token/owner/repo are unset. Use a fine-grained
-  // PAT scoped to "Issues: Read & Write" on the single target repo.
-  GITHUB_TOKEN: process.env.GITHUB_TOKEN || '',
-  GITHUB_OWNER: process.env.GITHUB_OWNER || '',
-  GITHUB_REPO: process.env.GITHUB_REPO || '',
-  // Comma-separated recipients emailed when an issue is filed. Standalone — if
-  // unset, no issue emails are sent (no fallback to SUMMARY_EMAIL_TO). Requires
-  // the relay to be configured for delivery.
-  ISSUE_EMAIL_TO: process.env.ISSUE_EMAIL_TO || '',
-  // Discord user IDs (comma-separated) to cc/@-mention at the end of the public
-  // reply when an issue is filed. Empty = no cc line.
-  ISSUE_CC_USER_IDS: process.env.ISSUE_CC_USER_IDS || '',
 };
 
 export function validateConfig() {

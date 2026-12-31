@@ -3,12 +3,8 @@ import { Config, validateConfig } from './config';
 import { recordCommand } from './commands/record';
 import { stopCommand } from './commands/stop';
 import { statusCommand } from './commands/status';
-import { testScheduleCommand } from './commands/test-schedule';
-import { grapevineCommand } from './commands/grapevine';
-import { scheduleCommand } from './commands/schedule';
 import { recordAccessCommand } from './commands/record-access';
 import { setSummaryChannelCommand } from './commands/set-summary-channel';
-import { openrecapperIssueCommand } from './commands/openrecapper-issue';
 
 validateConfig();
 
@@ -16,12 +12,8 @@ const commands = [
   recordCommand.data.toJSON(),
   stopCommand.data.toJSON(),
   statusCommand.data.toJSON(),
-  testScheduleCommand.data.toJSON(),
-  grapevineCommand.data.toJSON(),
-  scheduleCommand.data.toJSON(),
   recordAccessCommand.data.toJSON(),
   setSummaryChannelCommand.data.toJSON(),
-  openrecapperIssueCommand.data.toJSON(),
 ];
 
 const rest = new REST({ version: '10' }).setToken(Config.DISCORD_TOKEN);
@@ -30,7 +22,7 @@ const rest = new REST({ version: '10' }).setToken(Config.DISCORD_TOKEN);
 // Per-guild commands are shown ADDITIVELY with global ones in Discord, which
 // causes every overlapping command to appear duplicated. We only ever register
 // globally, so make sure no leftover guild-scoped copies linger.
-const CLEAR_GUILD_ID = process.env.CLEAR_GUILD_COMMANDS_ID || process.env.SCHEDULED_GUILD_ID || '';
+const CLEAR_GUILD_ID = process.env.CLEAR_GUILD_COMMANDS_ID || '';
 
 (async () => {
   try {
