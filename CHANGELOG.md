@@ -1,11 +1,27 @@
 # Changelog
 
-All notable changes to OpenRecapper are documented here.
+## [0.1.0] - Unreleased
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+This is the first version of Stag Hunt Recorder, refactored from OpenRecapper at commit d572730.
 
-## [Unreleased]
+### Added
+- Consent and withdrawal buttons. Only people who consent are heard.
+- Anonymous essay drafting through the Anthropic API, with a second checking call.
+- `/revise`, `/approve`, `/discard` and a 60 minute wipe.
+- Tests that watch for file writes and for transcript text in logs and channels.
+
+### Changed
+- Audio goes only to Deepgram, with `mip_opt_out=true`, and results stay in memory.
+- The bot no longer needs the Message Content intent.
+
+### Removed
+- Recording files, batch transcription, cloud storage, the relay, email, Grapevine, scheduling, GitHub issue filing, recording cleanup and extra recorder bots.
+
+---
+
+The entries below are the history of OpenRecapper before this refactor.
+
+## [OpenRecapper, unreleased]
 
 ### Fixed
 - Active schedules missing `textChannelId` are no longer silently armed until

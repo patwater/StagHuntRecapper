@@ -1,11 +1,11 @@
 {
-  "name": "openrecapper",
-  "version": "1.2.0",
-  "description": "Open-source Discord bot: records voice channels, transcribes, and writes AI call summaries.",
+  "name": "stag-hunt-recorder",
+  "version": "0.1.0",
+  "description": "Discord bot that listens to a Chatham House salon, with consent, and drafts one anonymous essay. Audio and transcripts stay in memory.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/The-Yak-Collective/openrecapper.git"
+    "url": "git+https://github.com/patwater/StagHuntRecapper.git"
   },
   "main": "dist/index.js",
   "scripts": {
@@ -36,5 +36,8 @@
     "@types/ws": "^8.18.2",
     "tsx": "^4.19.3",
     "typescript": "^5.7.3"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

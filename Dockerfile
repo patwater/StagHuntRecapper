@@ -14,9 +14,11 @@ RUN npm ci
 # Copy source
 COPY tsconfig.json ./
 COPY src/ ./src/
+COPY prompts/ ./prompts/
 
 # Build
 RUN npx tsc
 
-# Run
+# Run without root. See README.md for the flags that disable swap and core dumps.
+USER node
 CMD ["node", "dist/index.js"]

@@ -1,6 +1,7 @@
 node_modules
 dist
-recordings
+private
 .env
 *.log
 .git
+tests
