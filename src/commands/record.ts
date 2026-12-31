@@ -1,111 +1,39 @@
-import {
-  SlashCommandBuilder,
-  ChatInputCommandInteraction,
-  ChannelType,
-  PermissionFlagsBits,
-} from 'discord.js';
-import { WorkerManager, AlreadyRecordingError } from '../services/worker-manager';
-import { RecorderPool, NoRecorderAvailableError } from '../services/recorder-pool';
-import { adHocCallName } from '../services/call-naming';
-import { hasRecordPermission } from '../services/record-permission-store';
+import { ChannelType, InteractionContextType, MessageFlags, PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
 import { Config } from '../config';
+import type { Command } from './command';
 
-export const recordCommand = {
+export const recordCommand: Command = {
   data: new SlashCommandBuilder()
     .setName('record')
-    .setDescription('Start recording a voice channel')
+    .setDescription('Start a salon. Only people who consent are heard.')
+    .setContexts(InteractionContextType.Guild)
     .addChannelOption((option) =>
       option
         .setName('channel')
-        .setDescription('Voice channel to record')
-        .addChannelTypes(ChannelType.GuildVoice, ChannelType.GuildStageVoice)
-        .setRequired(true)
-    )
-    .addStringOption((option) => {
-      option
-        .setName('name')
-        .setDescription('Meeting name (date is appended automatically)')
-        .setRequired(true);
-      for (const name of Config.RECORD_MEETING_NAMES.slice(0, 25)) {
-        option.addChoices({ name, value: name });
-      }
-      return option;
-    }),
+        .setDescription('Voice channel the salon is in')
+        // Stage channels are left out: Discord does not encrypt them end to end.
+        .addChannelTypes(ChannelType.GuildVoice)
+        .setRequired(true)),
 
-  async execute(interaction: ChatInputCommandInteraction) {
-    if (!interaction.guild) {
-      await interaction.reply({ content: '❌ This command only works in servers.', ephemeral: true });
+  async execute(interaction, manager) {
+    if (!interaction.inCachedGuild()) {
+      await interaction.reply({ content: '❌ Use this in a server.', flags: MessageFlags.Ephemeral });
       return;
     }
-    const canRecord =
-      interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ||
-      hasRecordPermission(interaction.guild.id, interaction.user.id);
-    if (!canRecord) {
-      await interaction.reply({
-        content: '❌ You need Manage Server permission or explicit /record access from an admin.',
-        ephemeral: true,
-      });
+    const allowed = interaction.memberPermissions.has(PermissionFlagsBits.ManageGuild)
+      || Config.RECORD_ALLOWED_USER_IDS.includes(interaction.user.id);
+    if (!allowed) {
+      await interaction.reply({ content: '❌ You need the Manage Server permission, or to be on the bot\'s allowed list.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const channel = interaction.options.getChannel('channel', true);
+    if (channel.type !== ChannelType.GuildVoice || channel.guildId !== interaction.guildId) {
+      await interaction.reply({ content: '❌ Pick a voice channel in this server.', flags: MessageFlags.Ephemeral });
       return;
     }
 
-    const targetChannel = interaction.options.getChannel('channel');
-
-    if (!targetChannel || (targetChannel.type !== ChannelType.GuildVoice && targetChannel.type !== ChannelType.GuildStageVoice)) {
-      await interaction.reply({ content: '❌ Pick a voice or stage channel to record.', ephemeral: true });
-      return;
-    }
-    if (!('guildId' in targetChannel) || targetChannel.guildId !== interaction.guild.id) {
-      await interaction.reply({ content: '❌ That voice channel belongs to a different server.', ephemeral: true });
-      return;
-    }
-
-    const manager = WorkerManager.getInstance();
-
-    if (manager.isRecording(targetChannel.id)) {
-      await interaction.reply({ content: `⚠️ Already recording <#${targetChannel.id}>.`, ephemeral: true });
-      return;
-    }
-
-    await interaction.deferReply({ ephemeral: true });
-
-    try {
-      const nameOpt = interaction.options.getString('name', true);
-      // Hard gate: only allow names from the configured list. Discord's choice
-      // dropdown enforces this client-side, but we re-check server-side against
-      // the live config so a stale/removed choice or a hand-crafted interaction
-      // can't smuggle in an arbitrary meeting name.
-      if (!Config.RECORD_MEETING_NAMES.includes(nameOpt)) {
-        await interaction.editReply(
-          `❌ "${nameOpt}" is not an allowed meeting name. Pick one of: ${Config.RECORD_MEETING_NAMES.join(', ')}.`
-        );
-        return;
-      }
-      const callName = adHocCallName(nameOpt);
-
-      await manager.startRecording({
-        guildId: interaction.guild.id,
-        channelId: targetChannel.id,
-        requesterId: interaction.user.id,
-        textChannelId: interaction.channelId,
-        callName,
-      });
-
-      await interaction.editReply(`🔴 Recording started for **${callName}** in <#${targetChannel.id}>. Use \`/stop\` to end.`);
-    } catch (error) {
-      if (error instanceof AlreadyRecordingError) {
-        await interaction.editReply(`⚠️ Already recording <#${targetChannel.id}>.`);
-        return;
-      }
-      if (error instanceof NoRecorderAvailableError) {
-        const pool = RecorderPool.getInstance();
-        const cap = pool.capacityForGuild(interaction.guild.id);
-        await interaction.editReply(
-          `⚠️ All ${cap} recorder bot(s) in this server are busy. Try again when a meeting ends.`
-        );
-        return;
-      }
-      console.error('[Command:/record] Failed to start recording:', error);
-      await interaction.editReply('❌ Failed to start recording. Check the bot logs for details.');
-    }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    await manager.record(interaction.guildId, channel.id, interaction.user.id);
+    await interaction.editReply(`🦌 I am in <#${channel.id}> and have asked for consent in its chat. I hear nobody until they click. Use \`/stop\` to end.`);
   },
 };

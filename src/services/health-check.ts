@@ -1,133 +1,42 @@
+import Anthropic from '@anthropic-ai/sdk';
 import { Config } from '../config';
-import { StorageService } from './storage-service';
+import { errorCode, log } from '../log';
+import type { Messenger } from './messenger';
 
-export interface HealthResult {
-  ok: boolean;
-  detail: string;
+/** Check both API keys at startup, so a dead one does not surface mid-salon. */
+export async function runStartupChecks(messenger: Messenger): Promise<void> {
+  const [deepgram, anthropic] = await Promise.all([checkDeepgram(), checkAnthropic()]);
+  log('startup.checks', { deepgram, anthropic });
+  const failed = [
+    deepgram !== 'ok' && `Deepgram: \`${deepgram}\``,
+    anthropic !== 'ok' && `Anthropic: \`${anthropic}\``,
+  ].filter(Boolean);
+  if (failed.length > 0 && Config.ALERT_DISCORD_USER_ID) {
+    await messenger.notify(Config.ALERT_DISCORD_USER_ID, `🚨 Stag Hunt Recorder startup check failed. ${failed.join(', ')}`);
+  }
 }
 
-/**
- * Validate the Deepgram API key against Deepgram's REST API.
- * Hitting /v1/projects is a cheap, billing-free auth probe: a 200 means the
- * key is live, a 401 means it's been revoked/expired (the exact failure that
- * silently broke the June 8 call). Network/transient errors are reported but
- * not treated as a hard auth failure.
- */
-export async function checkDeepgram(): Promise<HealthResult> {
-  const key = Config.DEEPGRAM_API_KEY;
-  if (!key) return { ok: false, detail: 'DEEPGRAM_API_KEY is not set' };
-
+async function checkDeepgram(): Promise<string> {
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10_000);
+    // Keys are shared by every region, and this request carries no salon content.
     const res = await fetch('https://api.deepgram.com/v1/projects', {
-      headers: { Authorization: `Token ${key}` },
-      signal: controller.signal,
+      headers: { Authorization: `Token ${Config.DEEPGRAM_API_KEY}` },
+      signal: AbortSignal.timeout(10_000),
     });
-    clearTimeout(timer);
-
-    if (res.ok) return { ok: true, detail: `Deepgram key valid (HTTP ${res.status})` };
-    if (res.status === 401) {
-      return { ok: false, detail: 'Deepgram returned 401 INVALID_AUTH — the API key is revoked, expired, or the account is suspended' };
-    }
-    return { ok: false, detail: `Deepgram returned unexpected HTTP ${res.status}` };
-  } catch (err: any) {
-    return { ok: false, detail: `Could not reach Deepgram: ${err?.message || err}` };
-  }
-}
-
-/**
- * Validate the optional relay service (reached at Config.RELAY_URL).
- * Hitting its unauthenticated /health endpoint confirms both that the relay
- * process is up AND that the tunnel is connected — if the tunnel drops, AI
- * summaries and email degrade silently while Discord transcripts still post.
- * Skipped (treated as OK) when the relay isn't configured at all.
- */
-export async function checkR2(): Promise<HealthResult> {
-  if (!StorageService.isConfigured()) {
-    return { ok: true, detail: 'R2 not configured — cloud archival disabled (skipped)' };
-  }
-  try {
-    const storage = new StorageService();
-    await storage.probe();
-    return { ok: true, detail: `R2 bucket reachable: ${Config.R2_BUCKET}` };
-  } catch (err: any) {
-    return { ok: false, detail: `Could not reach R2 bucket ${Config.R2_BUCKET}: ${err?.message || err}` };
-  }
-}
-
-export async function checkRelay(): Promise<HealthResult> {
-  if (!Config.RELAY_TOKEN || !Config.RELAY_URL) {
-    return { ok: true, detail: 'Relay not configured — AI summary/email disabled (skipped)' };
-  }
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8_000);
-    const res = await fetch(`${Config.RELAY_URL}/health`, { signal: controller.signal });
-    clearTimeout(timer);
-    if (res.ok) return { ok: true, detail: `Relay reachable at ${Config.RELAY_URL} (HTTP ${res.status})` };
-    return { ok: false, detail: `Relay returned HTTP ${res.status} at ${Config.RELAY_URL}` };
-  } catch (err: any) {
-    return { ok: false, detail: `Could not reach relay at ${Config.RELAY_URL} (reverse SSH tunnel likely down): ${err?.message || err}` };
-  }
-}
-
-/**
- * Run all startup health checks. Logs results loudly and DMs the alert user
- * if anything is wrong, so failures surface immediately on boot rather than
- * silently failing mid-call.
- *
- * Deepgram is CRITICAL (no transcription without it). Relay/R2 are DEGRADED.
- */
-export async function runStartupHealthChecks(client: any): Promise<void> {
-  const [dg, relay, r2] = await Promise.all([checkDeepgram(), checkRelay(), checkR2()]);
-
-  if (dg.ok) console.log(`[HealthCheck] ✅ ${dg.detail}`);
-  else {
-    console.error('========================================================');
-    console.error(`[HealthCheck] ❌ DEEPGRAM CHECK FAILED: ${dg.detail}`);
-    console.error('[HealthCheck] Transcription WILL NOT WORK until this is fixed.');
-    console.error('========================================================');
-  }
-
-  if (relay.ok) console.log(`[HealthCheck] ✅ ${relay.detail}`);
-  else console.error(`[HealthCheck] ⚠️  RELAY CHECK FAILED: ${relay.detail}`);
-
-  if (r2.ok) console.log(`[HealthCheck] ✅ ${r2.detail}`);
-  else console.error(`[HealthCheck] ⚠️  R2 CHECK FAILED: ${r2.detail}`);
-
-  if (dg.ok && relay.ok && r2.ok) return;
-
-  const userId = Config.ALERT_DISCORD_USER_ID;
-  if (!userId) return;
-
-  const lines: string[] = [`🚨 **${Config.BOT_NAME} startup health check failed**\n`];
-  if (!dg.ok) {
-    lines.push(
-      `**❌ Deepgram (critical):** ${dg.detail}\n` +
-      `Transcription (live + batch) will not work until the \`DEEPGRAM_API_KEY\` is replaced and the bot restarted. ` +
-      `This is the failure that silently broke a scheduled call before — fix it before the next one.\n`
-    );
-  }
-  if (!relay.ok) {
-    lines.push(
-      `**⚠️ Relay (degraded):** ${relay.detail}\n` +
-      `Discord transcripts will still post, but AI summaries + email won't. ` +
-      `Check that the relay service is running and reachable at \`RELAY_URL\`.`
-    );
-  }
-  if (!r2.ok) {
-    lines.push(
-      `**⚠️ R2 (degraded):** ${r2.detail}\n` +
-      `Discord transcripts may still post, but cloud audio/transcript links may be unavailable.`
-    );
-  }
-
-  try {
-    const user = await client.users.fetch(userId);
-    await user.send(lines.join('\n'));
-    console.log(`[HealthCheck] Alerted user ${userId} via DM`);
+    await res.body?.cancel();
+    // A key limited to transcription may be refused here (403) and still work.
+    return res.ok || res.status === 403 ? 'ok' : String(res.status);
   } catch (err) {
-    console.error('[HealthCheck] Failed to DM alert user:', err);
+    return errorCode(err);
+  }
+}
+
+async function checkAnthropic(): Promise<string> {
+  try {
+    const client = new Anthropic({ apiKey: Config.ANTHROPIC_API_KEY, baseURL: 'https://api.anthropic.com', logLevel: 'off' });
+    await client.models.retrieve(Config.ANTHROPIC_MODEL, undefined, { timeout: 10_000, maxRetries: 1 });
+    return 'ok';
+  } catch (err) {
+    return errorCode(err);
   }
 }

@@ -1,76 +1,21 @@
-import {
-  SlashCommandBuilder,
-  ChatInputCommandInteraction,
-  ChannelType,
-  PermissionFlagsBits,
-} from 'discord.js';
-import { WorkerManager } from '../services/worker-manager';
-import { hasRecordPermission } from '../services/record-permission-store';
-import { getSummaryChannelForGuild } from '../services/summary-channel-store';
+import { InteractionContextType, MessageFlags, PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
+import { SessionError } from '../services/session-manager';
+import type { Command } from './command';
 
-export const stopCommand = {
+export const stopCommand: Command = {
   data: new SlashCommandBuilder()
     .setName('stop')
-    .setDescription('Stop recording a voice channel')
-    // No setDefaultMemberPermissions: Discord gates command *visibility* on this
-    // static flag and cannot consult our per-user record grants. Mirror /record
-    // (visible to all, enforced at runtime) so granted users can stop the
-    // recordings they are allowed to start.
-    .addChannelOption((option) =>
-      option
-        .setName('channel')
-        .setDescription('Voice channel to stop recording')
-        .addChannelTypes(ChannelType.GuildVoice, ChannelType.GuildStageVoice)
-        .setRequired(true)
-    ),
+    .setDescription('End the salon and send the facilitator a draft')
+    .setContexts(InteractionContextType.Guild),
 
-  async execute(interaction: ChatInputCommandInteraction) {
-    if (!interaction.guild) {
-      await interaction.reply({ content: '❌ This command only works in servers.', ephemeral: true });
-      return;
+  async execute(interaction, manager) {
+    const session = interaction.guildId ? manager.listeningIn(interaction.guildId) : undefined;
+    if (session?.state !== 'listening') throw new SessionError('No salon is being heard in this server.');
+    if (session.facilitatorId !== interaction.user.id && !interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+      throw new SessionError('Only the facilitator or a server manager can end the salon.');
     }
-    const canStop =
-      interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ||
-      hasRecordPermission(interaction.guild.id, interaction.user.id);
-    if (!canStop) {
-      await interaction.reply({
-        content: '❌ You need Manage Server permission or explicit /record access from an admin.',
-        ephemeral: true,
-      });
-      return;
-    }
-
-    const manager = WorkerManager.getInstance();
-
-    const channelOption = interaction.options.getChannel('channel', true);
-    if ('guildId' in channelOption && channelOption.guildId !== interaction.guild.id) {
-      await interaction.reply({ content: '❌ That voice channel belongs to a different server.', ephemeral: true });
-      return;
-    }
-    const targetChannelId = channelOption.id;
-
-    const session = manager.getSession(targetChannelId);
-    if (!session) {
-      await interaction.reply({ content: `⚠️ Not recording <#${targetChannelId}>.`, ephemeral: true });
-      return;
-    }
-    if (session.guildId !== interaction.guild.id) {
-      await interaction.reply({ content: '❌ That recording belongs to a different server.', ephemeral: true });
-      return;
-    }
-
-    await interaction.deferReply({ ephemeral: true });
-
-    try {
-      const result = await manager.stopRecording(targetChannelId);
-      const summaryChannelId = getSummaryChannelForGuild(interaction.guild.id);
-      const destination = summaryChannelId ? `in <#${summaryChannelId}>` : 'here';
-      await interaction.editReply(
-        `⏹️ Recording stopped in <#${targetChannelId}>. Transcribing ${result.fileCount} audio stream(s)... Results will be posted ${destination}.`
-      );
-    } catch (error) {
-      console.error('[Command:/stop] Failed to stop recording:', error);
-      await interaction.editReply('❌ Failed to stop recording. Check the bot logs for details.');
-    }
+    // Drafting takes minutes, so answer now. The result goes to the facilitator's DM.
+    void manager.stop(session);
+    await interaction.reply({ content: '⏹️ I have stopped listening. The draft goes to the facilitator by DM in a few minutes.', flags: MessageFlags.Ephemeral });
   },
 };

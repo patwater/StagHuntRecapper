@@ -1,157 +1,73 @@
-import { Client, GatewayIntentBits, Events, Collection, Interaction, VoiceState } from 'discord.js';
-import { Config, validateConfig } from './config';
-import { setClient } from './client';
-import { recordCommand } from './commands/record';
-import { stopCommand } from './commands/stop';
-import { statusCommand } from './commands/status';
-import { recordAccessCommand } from './commands/record-access';
-import { setSummaryChannelCommand } from './commands/set-summary-channel';
-import { WorkerManager } from './services/worker-manager';
-import { RecorderPool } from './services/recorder-pool';
-import { runStartupHealthChecks } from './services/health-check';
+import { Client, Events, GatewayIntentBits } from 'discord.js';
+import { Config, loadSystemPrompt, validateConfig } from './config';
+import { handleInteraction, handleVoiceState } from './interactions';
+import { errorCode, log } from './log';
+import { runStartupChecks } from './services/health-check';
+import { LiveTranscriptionService } from './services/live-transcription-service';
+import { DiscordMessenger } from './services/messenger';
+import { SessionManager } from './services/session-manager';
+import { AnthropicSynthesizer } from './services/synthesis-service';
+import { VoiceWorker } from './workers/voice-worker';
 
-validateConfig();
+// Node prints whole errors by default, and an error can carry message text.
+// Log the code only, and stay up: exiting would lose a session held in memory.
+process.on('unhandledRejection', (err) => log('process.unhandled_rejection', { code: errorCode(err) }));
+process.on('uncaughtException', (err) => log('process.uncaught_exception', { code: errorCode(err) }));
 
-// Prevent DAVE/voice errors from crashing the process
-process.on('unhandledRejection', (err) => {
-  console.error('[Process] Unhandled rejection:', err);
-});
-
-process.on('uncaughtException', (err) => {
-  console.error('[Process] Uncaught exception:', err);
-  // Only exit on truly fatal errors, not DAVE key exchange issues
-  if (err.message?.includes('ECONNRESET') || err.message?.includes('EPIPE')) {
-    process.exit(1);
-  }
-});
-
-const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildVoiceStates,
-  ],
-});
-
-const commands = new Collection<string, any>();
-commands.set(recordCommand.data.name, recordCommand);
-commands.set(stopCommand.data.name, stopCommand);
-commands.set(statusCommand.data.name, statusCommand);
-commands.set(recordAccessCommand.data.name, recordAccessCommand);
-commands.set(setSummaryChannelCommand.data.name, setSummaryChannelCommand);
-
-setClient(client);
-
-const pool = RecorderPool.getInstance();
-pool.register(client); // primary doubles as a recorder
-
-// Voice-only recorder identities (tokens[1..]) — minimal intents; all text,
-// interaction, and member-resolution work stays on the primary.
-const recorderClients: Client[] = Config.DISCORD_TOKENS.slice(1).map(() =>
-  new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] })
-);
-for (const rc of recorderClients) {
-  rc.once(Events.ClientReady, (c) => console.log(`✅ Recorder logged in as ${c.user.tag}`));
-  pool.register(rc);
-}
-
-client.once(Events.ClientReady, (c) => {
-  console.log(`✅ Logged in as ${c.user.tag}`);
-  WorkerManager.getInstance().sweepOrphanSessions();
-  runStartupHealthChecks(c).catch((err) => console.error('[HealthCheck] Unexpected error:', err));
-});
-
-client.on(Events.InteractionCreate, async (interaction: Interaction) => {
-  console.log(`[Interaction] Received: type=${interaction.type} id=${interaction.id}`);
-
-  // Autocomplete (e.g. /schedule's `schedule:` option) arrives as its own
-  // interaction type and must be answered separately from command execution.
-  if (interaction.isAutocomplete()) {
-    const command = commands.get(interaction.commandName);
-    if (command?.autocomplete) {
-      try {
-        await command.autocomplete(interaction);
-      } catch (err) {
-        console.error(`[Interaction] Autocomplete error for /${interaction.commandName}:`, err);
-      }
-    }
-    return;
-  }
-
-  if (!interaction.isChatInputCommand()) return;
-
-  console.log(`[Interaction] Command: /${interaction.commandName}`);
-  const command = commands.get(interaction.commandName);
-  if (!command) return;
-
-  try {
-    await command.execute(interaction);
-  } catch (error) {
-    console.error(`Error executing /${interaction.commandName}:`, error);
-    const reply = { content: '❌ An error occurred.', ephemeral: true };
-    if (interaction.replied || interaction.deferred) {
-      await interaction.followUp(reply);
-    } else {
-      await interaction.reply(reply);
-    }
-  }
-});
-
-// Auto-stop recording when the bot is the last one in the voice channel
-const stoppingChannels = new Set<string>();
-client.on(Events.VoiceStateUpdate, async (oldState: VoiceState, newState: VoiceState) => {
-  // We care about someone leaving a channel (oldState had a channel)
-  if (!oldState.channel) return;
-
-  const manager = WorkerManager.getInstance();
-  const channelId = oldState.channel.id;
-
-  // Is this channel being recorded?
-  if (!manager.isRecording(channelId)) return;
-
-  // Guard against double-stop from simultaneous leave events
-  if (stoppingChannels.has(channelId)) return;
-
-  // Count non-bot members still in the channel
-  const members = oldState.channel.members.filter((m) => !m.user.bot);
-  if (members.size > 0) return;
-
-  // Everyone left — auto-stop
-  stoppingChannels.add(channelId);
-  console.log(`[AutoStop] All users left <#${channelId}>, stopping recording`);
-  try {
-    await manager.stopRecording(channelId);
-  } catch (err) {
-    console.error('[AutoStop] Failed to stop recording:', err);
-  } finally {
-    stoppingChannels.delete(channelId);
-  }
-});
-
-let shuttingDown = false;
-async function gracefulShutdown(signal: NodeJS.Signals): Promise<void> {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  console.log(`[Shutdown] Received ${signal}; stopping active recordings before exit`);
-  try {
-    await WorkerManager.getInstance().stopAllActiveSessions(signal);
-    await client.destroy();
-    await Promise.allSettled(recorderClients.map((rc) => rc.destroy()));
-    console.log('[Shutdown] Graceful shutdown complete');
-    process.exit(0);
-  } catch (err) {
-    console.error('[Shutdown] Graceful shutdown failed:', err);
-    process.exit(1);
-  }
-}
-
-process.on('SIGINT', () => { void gracefulShutdown('SIGINT'); });
-process.on('SIGTERM', () => { void gracefulShutdown('SIGTERM'); });
-
-client.login(Config.DISCORD_TOKENS[0]);
-// Recorder logins are independent: one failing just reduces per-guild
-// capacity (the pool skips non-ready clients); it must not take the bot down.
-Config.DISCORD_TOKENS.slice(1).forEach((token, i) => {
-  recorderClients[i].login(token).catch((err) => {
-    console.error(`[Startup] Recorder client ${i + 1} failed to log in (capacity reduced):`, err);
+function createManager(client: Client, messenger: DiscordMessenger): SessionManager {
+  return new SessionManager({
+    messenger,
+    synthesizer: new AnthropicSynthesizer({
+      apiKey: Config.ANTHROPIC_API_KEY,
+      model: Config.ANTHROPIC_MODEL,
+      systemPrompt: loadSystemPrompt(),
+    }),
+    createLive: (onTrouble) => new LiveTranscriptionService({
+      apiKey: Config.DEEPGRAM_API_KEY, host: Config.DEEPGRAM_HOST, onTrouble,
+    }),
+    createWorker: (where) => new VoiceWorker({ client, ...where }),
+    silenceTimeoutMs: Config.SILENCE_TIMEOUT_MINUTES * 60_000,
   });
+}
+
+async function main(): Promise<void> {
+  validateConfig(['DISCORD_TOKEN', 'DISCORD_CLIENT_ID', 'DEEPGRAM_API_KEY', 'ANTHROPIC_API_KEY']);
+  const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
+  const messenger = new DiscordMessenger(client);
+  const manager = createManager(client, messenger);
+
+  client.on(Events.Error, (err) => log('discord.error', { code: errorCode(err) }));
+  client.once(Events.ClientReady, () => {
+    log('discord.ready');
+    void runStartupChecks(messenger);
+  });
+
+  client.on(Events.InteractionCreate, (interaction) => void handleInteraction(interaction, manager));
+  client.on(Events.VoiceStateUpdate, (_before, after) => handleVoiceState(after, manager));
+
+  let stopping = false;
+  const shutdown = async (): Promise<void> => {
+    if (stopping) return;
+    stopping = true;
+    const facilitators = manager.shutdown();
+    log('process.shutdown', { sessions: facilitators.length });
+    const farewell = Promise.all(facilitators.map((id) =>
+      messenger.notify(id, 'The bot is shutting down, so your session and its transcript are gone. Any draft above stays here.')));
+    await Promise.race([farewell, new Promise((resolve) => setTimeout(resolve, 3_000))]);
+    await client.destroy();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => void shutdown());
+  process.on('SIGTERM', () => void shutdown());
+
+  await client.login(Config.DISCORD_TOKEN);
+}
+
+main().catch((err: unknown) => {
+  // Configuration errors name variables, never values, so they are safe to print.
+  if (err instanceof Error && /^(Missing required env vars|DEEPGRAM_HOST|SILENCE_TIMEOUT_MINUTES)/.test(err.message)) {
+    process.stderr.write(`${err.message}\n`);
+  }
+  log('process.start_failed', { code: errorCode(err) });
+  process.exit(1);
 });

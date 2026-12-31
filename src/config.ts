@@ -1,73 +1,41 @@
-import { config } from 'dotenv';
+import { readFileSync } from 'fs';
 import path from 'path';
+import { config } from 'dotenv';
+import { DEEPGRAM_HOSTS } from './services/deepgram-url';
 
-// Load .env from project root (ignored in production if not present)
-config({ path: path.join(__dirname, '..', '.env') });
+config({ path: path.join(__dirname, '..', '.env'), quiet: true });
 
-// Comma-separated bot tokens. tokens[0] is the "primary" (slash commands,
-// delivery, member resolution — and it can record too). Additional tokens are
-// voice-only recorder identities. Number of tokens = max concurrent
-// recordings per server. Falls back to the legacy single DISCORD_TOKEN.
-const tokens = (process.env.DISCORD_TOKENS || process.env.DISCORD_TOKEN || '')
-  .split(',')
-  .map((t) => t.trim())
-  .filter(Boolean);
-
-const recordMeetingNames = (process.env.RECORD_MEETING_NAMES || 'UNNAMED-MEETING')
-  .split(',')
-  .map((t) => t.trim())
-  .filter(Boolean);
-if (recordMeetingNames.length === 0) recordMeetingNames.push('UNNAMED-MEETING');
+const env = (name: string): string => (process.env[name] ?? '').trim();
 
 export const Config = {
-  DISCORD_TOKENS: tokens,
-  // Primary token — kept so existing single-token call sites
-  // (register-commands.ts, index.ts) stay unchanged.
-  DISCORD_TOKEN: tokens[0] ?? '',
-  DISCORD_CLIENT_ID: process.env.DISCORD_CLIENT_ID!,
-  DEEPGRAM_API_KEY: process.env.DEEPGRAM_API_KEY!,
-  // Display name used in health-check alerts and email subjects.
-  BOT_NAME: process.env.BOT_NAME || 'OpenRecapper',
-  // Meeting names offered by /record's name option. Date is appended automatically.
-  RECORD_MEETING_NAMES: recordMeetingNames,
-  RECORDINGS_DIR: process.env.RECORDINGS_DIR || path.join(__dirname, '..', 'recordings'),
-  R2_ACCOUNT_ID: process.env.R2_ACCOUNT_ID || '',
-  R2_ACCESS_KEY_ID: process.env.R2_ACCESS_KEY_ID || '',
-  R2_SECRET_ACCESS_KEY: process.env.R2_SECRET_ACCESS_KEY || '',
-  R2_BUCKET: process.env.R2_BUCKET || '',
-  R2_ENDPOINT: process.env.R2_ENDPOINT || '',
-  R2_PUBLIC_URL: process.env.R2_PUBLIC_URL || '',
-  // User to DM when a startup health check fails (optional).
-  ALERT_DISCORD_USER_ID: process.env.ALERT_DISCORD_USER_ID || '',
-  // AI summary + email are routed through a small companion "relay" HTTP
-  // service that bridges to an LLM provider (for summaries) and an email
-  // gateway. Summarization/email are skipped gracefully if RELAY_TOKEN is unset,
-  // so the bot still records and transcribes without a relay configured.
-  // See README “AI summaries & email (optional)” for the expected relay API.
-  RELAY_URL: process.env.RELAY_URL || 'http://127.0.0.1:8787',
-  RELAY_TOKEN: process.env.RELAY_TOKEN || '',
-  // Gateway model used for summaries (cost-optimal default). Empty => relay default.
-  SUMMARY_MODEL: process.env.SUMMARY_MODEL || '',
-  // What the group reads/discusses — tunes the summary template wording.
-  SUMMARY_GROUP_NAME: process.env.SUMMARY_GROUP_NAME || 'study group',
-  // Where to email the summary + transcript links after each call (optional).
-  SUMMARY_EMAIL_TO: process.env.SUMMARY_EMAIL_TO || '',
-  // Minutes of silence (no opus packets from any user) before the bot
-  // auto-leaves the voice channel. Generous default (20 min) to accommodate
-  // study-group silent reading periods. Set to 0 to disable.
-  SILENCE_TIMEOUT_MINUTES: parseInt(process.env.SILENCE_TIMEOUT_MINUTES || '20', 10),
-  // Optional override for where per-guild /record grants are persisted.
-  // Defaults to ./data/record-permissions.json (managed via /record-access).
-  RECORD_PERMISSIONS_FILE: process.env.RECORD_PERMISSIONS_FILE || '',
-  SUMMARY_CHANNELS_FILE: process.env.SUMMARY_CHANNELS_FILE || '',
+  DISCORD_TOKEN: env('DISCORD_TOKEN'),
+  DISCORD_CLIENT_ID: env('DISCORD_CLIENT_ID'),
+  DEEPGRAM_API_KEY: env('DEEPGRAM_API_KEY'),
+  DEEPGRAM_HOST: env('DEEPGRAM_HOST') || 'api.us.deepgram.com',
+  ANTHROPIC_API_KEY: env('ANTHROPIC_API_KEY'),
+  ANTHROPIC_MODEL: env('ANTHROPIC_MODEL') || 'claude-opus-5-6',
+  // People who may use /record without the Manage Server permission.
+  RECORD_ALLOWED_USER_IDS: env('RECORD_ALLOWED_USER_IDS').split(',').map((id) => id.trim()).filter(Boolean),
+  // Minutes without consented speech before the bot leaves and drafts. 0 disables.
+  SILENCE_TIMEOUT_MINUTES: Number(env('SILENCE_TIMEOUT_MINUTES') || '20'),
+  // Optional private style guide, read once at startup and appended to the prompt.
+  PRIVATE_STYLE_GUIDE: env('PRIVATE_STYLE_GUIDE'),
+  // Who to DM if a startup check fails.
+  ALERT_DISCORD_USER_ID: env('ALERT_DISCORD_USER_ID'),
 };
 
-export function validateConfig() {
-  const missing: string[] = [];
-  if (Config.DISCORD_TOKENS.length === 0) missing.push('DISCORD_TOKENS (or DISCORD_TOKEN)');
-  if (!Config.DISCORD_CLIENT_ID) missing.push('DISCORD_CLIENT_ID');
-  if (!Config.DEEPGRAM_API_KEY) missing.push('DEEPGRAM_API_KEY');
-  if (missing.length > 0) {
-    throw new Error(`Missing required env vars: ${missing.join(', ')}`);
+export function validateConfig(names: (keyof typeof Config)[]): void {
+  const missing = names.filter((name) => !Config[name]);
+  if (missing.length > 0) throw new Error(`Missing required env vars: ${missing.join(', ')}`);
+  if (!(DEEPGRAM_HOSTS as readonly string[]).includes(Config.DEEPGRAM_HOST)) {
+    throw new Error(`DEEPGRAM_HOST must be one of: ${DEEPGRAM_HOSTS.join(', ')}`);
   }
+  if (!(Config.SILENCE_TIMEOUT_MINUTES >= 0)) throw new Error('SILENCE_TIMEOUT_MINUTES must be a number');
+}
+
+export function loadSystemPrompt(): string {
+  const prompt = readFileSync(path.join(__dirname, '..', 'prompts', 'stag-hunt.md'), 'utf8');
+  if (!Config.PRIVATE_STYLE_GUIDE) return prompt;
+  const guide = readFileSync(Config.PRIVATE_STYLE_GUIDE, 'utf8');
+  return `${prompt}\n\n# House style guide\n\nUse this for voice. Wherever it conflicts with the rules above, the rules above win.\n\n${guide}`;
 }

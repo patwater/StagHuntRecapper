@@ -1,46 +1,15 @@
-import { REST, Routes, SlashCommandBuilder } from 'discord.js';
+import { REST, Routes } from 'discord.js';
+import { commands } from './commands';
 import { Config, validateConfig } from './config';
-import { recordCommand } from './commands/record';
-import { stopCommand } from './commands/stop';
-import { statusCommand } from './commands/status';
-import { recordAccessCommand } from './commands/record-access';
-import { setSummaryChannelCommand } from './commands/set-summary-channel';
+import { errorCode, log } from './log';
 
-validateConfig();
+validateConfig(['DISCORD_TOKEN', 'DISCORD_CLIENT_ID']);
 
-const commands = [
-  recordCommand.data.toJSON(),
-  stopCommand.data.toJSON(),
-  statusCommand.data.toJSON(),
-  recordAccessCommand.data.toJSON(),
-  setSummaryChannelCommand.data.toJSON(),
-];
-
-const rest = new REST({ version: '10' }).setToken(Config.DISCORD_TOKEN);
-
-// Optional: a guild id whose stale per-guild commands should be cleared.
-// Per-guild commands are shown ADDITIVELY with global ones in Discord, which
-// causes every overlapping command to appear duplicated. We only ever register
-// globally, so make sure no leftover guild-scoped copies linger.
-const CLEAR_GUILD_ID = process.env.CLEAR_GUILD_COMMANDS_ID || '';
-
-(async () => {
-  try {
-    console.log(`Registering ${commands.length} slash commands...`);
-    await rest.put(
-      Routes.applicationCommands(Config.DISCORD_CLIENT_ID),
-      { body: commands },
-    );
-    console.log('✅ Slash commands registered globally.');
-
-    if (CLEAR_GUILD_ID) {
-      await rest.put(
-        Routes.applicationGuildCommands(Config.DISCORD_CLIENT_ID, CLEAR_GUILD_ID),
-        { body: [] },
-      );
-      console.log(`🧹 Cleared stale guild-scoped commands for guild ${CLEAR_GUILD_ID}.`);
-    }
-  } catch (error) {
-    console.error('Failed to register commands:', error);
-  }
-})();
+new REST({ version: '10' })
+  .setToken(Config.DISCORD_TOKEN)
+  .put(Routes.applicationCommands(Config.DISCORD_CLIENT_ID), { body: commands.map((c) => c.data.toJSON()) })
+  .then(() => log('commands.registered', { count: commands.length }))
+  .catch((err) => {
+    log('commands.failed', { code: errorCode(err) });
+    process.exitCode = 1;
+  });

@@ -1,290 +1,318 @@
 import WebSocket from 'ws';
-import { Config } from '../config';
-import { TextChannel } from 'discord.js';
+import { randomInt } from 'crypto';
+import { errorCode, log } from '../log';
+import { buildDeepgramUrl } from './deepgram-url';
 
-interface PendingTranscript {
-  username: string;
+/** 48 kHz, 16-bit, stereo: 192 bytes per millisecond. */
+const PCM_BYTES_PER_MS = 192;
+const CONNECT_TIMEOUT_MS = 10_000;
+/** Deepgram asks for a KeepAlive every 3 to 5 seconds. */
+const KEEPALIVE_MS = 4_000;
+/** Discord sends no packets during a pause, so ask for results once one starts. */
+const QUIET_MS = 1_000;
+/** Audio held in memory while a socket connects or reconnects. */
+const MAX_QUEUED_MS = 60_000;
+const MAX_BACKOFF_MS = 15_000;
+
+interface Segment {
+  speaker: number;
+  at: number;
   text: string;
-  timestamp: number;
+}
+
+/** One Deepgram socket. Tracked until it really closes, whoever replaced it. */
+interface Stream {
+  ws: WebSocket;
+  speaker: number;
+  /** We have asked it to close, so a close is expected. */
+  closing: boolean;
+  /** The speaker withdrew: drop anything that still arrives. */
+  discarded: boolean;
+  sentMs: number;
+  /** Where each burst of speech sits in the stream and on the clock. */
+  bursts: { streamMs: number; wallMs: number }[];
+  lastAudioAt: number;
+  keepAlive?: NodeJS.Timeout;
+  quiet?: NodeJS.Timeout;
+  closed: Promise<void>;
+}
+
+/** One consenting person for as long as the session listens. */
+interface Channel {
+  speaker: number;
+  stream: Stream | null;
+  queue: { pcm: Buffer; at: number }[];
+  queuedMs: number;
+  /** The Discord stream ended: close once the queue has been sent. */
+  ending: boolean;
+  failures: number;
+  retry?: NodeJS.Timeout;
+}
+
+export interface LiveTranscriptionOptions {
+  apiKey: string;
+  host: string;
+  /** Overridden only by tests. */
+  connect?: (url: string, headers: Record<string, string>) => WebSocket;
+  /** Called once, the first time a connection fails. */
+  onTrouble?: () => void;
+}
+
+export interface FinishedTranscript {
+  text: string;
+  words: number;
+  speakers: number;
+  /** Interruptions that may have lost words. */
+  gaps: number;
 }
 
 /**
- * Manages real-time transcription for a recording session.
- * Opens one Deepgram WebSocket per speaker, buffers results,
- * and posts batched transcripts to a Discord text channel.
+ * Sends each consenting speaker's audio to Deepgram and keeps the final
+ * results in memory. Nothing here writes to disk, a log or a channel.
  */
 export class LiveTranscriptionService {
-  private connections: Map<string, WebSocket> = new Map(); // userId -> WS
-  private keepAliveTimers: Map<string, NodeJS.Timeout> = new Map(); // userId -> keepalive interval
-  private userNames: Map<string, string> = new Map(); // userId -> display name
-  private textChannel: TextChannel;
-  private buffer: PendingTranscript[] = [];
-  private flushTimer: NodeJS.Timeout | null = null;
-  private closed = false;
+  private channels = new Map<string, Channel>();
+  private streams = new Set<Stream>();
+  private segments: Segment[] = [];
+  private nextSpeaker = 0;
+  private gaps = 0;
+  private troubled = false;
+  private finished = false;
 
-  // Buffer transcripts for this many ms before posting
-  private static FLUSH_INTERVAL_MS = 3000;
-  // Max characters per Discord message
-  private static MAX_MESSAGE_LENGTH = 1900;
+  constructor(private readonly options: LiveTranscriptionOptions) {}
 
-  constructor(textChannel: TextChannel) {
-    this.textChannel = textChannel;
+  sendAudio(userId: string, pcm: Buffer): void {
+    if (this.finished) return;
+    let channel = this.channels.get(userId);
+    if (!channel) {
+      channel = { speaker: this.nextSpeaker++, stream: null, queue: [], queuedMs: 0, ending: false, failures: 0 };
+      this.channels.set(userId, channel);
+    }
+    channel.ending = false;
+
+    const at = Date.now();
+    if (channel.stream?.ws.readyState === WebSocket.OPEN) {
+      this.transmit(channel.stream, pcm, at);
+      return;
+    }
+    channel.queue.push({ pcm, at });
+    channel.queuedMs += pcm.length / PCM_BYTES_PER_MS;
+    if (channel.queuedMs > MAX_QUEUED_MS) {
+      this.gaps++;
+      channel.queue.length = 0;
+      channel.queuedMs = 0;
+    }
+    if (!channel.stream && !channel.retry) this.open(channel);
+  }
+
+  /** The Discord stream ended after silence. Its last results are still owed. */
+  endAudio(userId: string): void {
+    const channel = this.channels.get(userId);
+    if (channel) this.closeWhenSent(channel);
+  }
+
+  /** Stop at once and erase everything this person said. */
+  withdraw(userId: string): void {
+    const channel = this.channels.get(userId);
+    if (!channel) return;
+    this.channels.delete(userId);
+    clearTimeout(channel.retry);
+    channel.queue.length = 0;
+    for (const stream of this.streams) {
+      if (stream.speaker !== channel.speaker) continue;
+      stream.discarded = true;
+      stream.closing = true;
+      stream.ws.terminate();
+    }
+    this.segments = this.segments.filter((s) => s.speaker !== channel.speaker);
   }
 
   /**
-   * Resolve a Discord user ID to a display name.
+   * Close every socket, including those already closing after a silence, and
+   * wait for Deepgram to deliver what it owes. Then label the speakers in
+   * random order and forget who was who.
    */
-  async resolveUsername(userId: string): Promise<string> {
-    if (this.userNames.has(userId)) return this.userNames.get(userId)!;
-
-    try {
-      const { getClient } = require('../client');
-      const client = getClient();
-      const guild = this.textChannel.guild;
-      const member = await guild.members.fetch(userId);
-      const name = member.displayName || member.user.username;
-      this.userNames.set(userId, name);
-      return name;
-    } catch {
-      const fallback = `User ${userId.slice(-4)}`;
-      this.userNames.set(userId, fallback);
-      return fallback;
+  async finish(timeoutMs = 15_000): Promise<FinishedTranscript> {
+    this.finished = true;
+    for (const channel of this.channels.values()) {
+      clearTimeout(channel.retry);
+      channel.retry = undefined;
+      this.closeWhenSent(channel);
     }
-  }
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); });
+    await Promise.race([Promise.all([...this.streams].map((s) => s.closed)), timeout]);
+    clearTimeout(timer);
 
-  /**
-   * Open a Deepgram streaming WebSocket for a user and return
-   * a writable callback to send PCM audio data.
-   */
-  async openStreamForUser(userId: string): Promise<(pcmChunk: Buffer) => void> {
-    // If we already have an open connection for this user (e.g. opus stream
-    // auto-closed and re-subscribed), reuse it
-    const existing = this.connections.get(userId);
-    if (existing && existing.readyState === WebSocket.OPEN) {
-      console.log(`[LiveTranscription] Reusing existing Deepgram stream for user ${userId}`);
-      this.startKeepAliveTimer(userId, existing);
-      return (pcmChunk: Buffer) => {
-        if (existing.readyState === WebSocket.OPEN) {
-          existing.send(pcmChunk);
-          this.resetKeepAliveTimer(userId, existing);
-        }
-      };
+    if (this.streams.size > 0) {
+      log('deepgram.close_timeout', { streams: this.streams.size });
+      this.gaps += this.streams.size;
     }
-
-    const username = await this.resolveUsername(userId);
-
-    const params = new URLSearchParams({
-      model: 'nova-3',
-      encoding: 'linear16',
-      sample_rate: '48000',
-      channels: '2',
-      punctuate: 'true',
-      smart_format: 'true',
-      interim_results: 'false',
-    });
-
-    const url = `wss://api.deepgram.com/v1/listen?${params.toString()}`;
-
-    const ws = new WebSocket(url, {
-      headers: {
-        Authorization: `Token ${Config.DEEPGRAM_API_KEY}`,
-      },
-    });
-
-    return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reject(new Error(`[LiveTranscription] Deepgram WS timeout for ${username}`));
-      }, 10000);
-
-      ws.on('open', () => {
-        clearTimeout(timeout);
-        console.log(`[LiveTranscription] Deepgram stream opened for ${username}`);
-        this.connections.set(userId, ws);
-        this.startFlushTimer();
-
-        // Start a keepalive timer — if no audio arrives for 8s, send
-        // Deepgram a KeepAlive so it doesn't close the WS (its timeout is ~12s).
-        this.startKeepAliveTimer(userId, ws);
-
-        resolve((pcmChunk: Buffer) => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(pcmChunk);
-            // Reset the keepalive timer on every audio send
-            this.resetKeepAliveTimer(userId, ws);
-          }
-        });
-      });
-
-      ws.on('message', (data: WebSocket.Data) => {
-        try {
-          const msg = JSON.parse(data.toString());
-          if (msg.type === 'Results' && msg.is_final && msg.channel?.alternatives?.[0]) {
-            const transcript = msg.channel.alternatives[0].transcript?.trim();
-            if (transcript) {
-              this.buffer.push({
-                username,
-                text: transcript,
-                timestamp: Date.now(),
-              });
-            }
-          }
-        } catch (err) {
-          console.error('[LiveTranscription] Error parsing Deepgram message:', err);
-        }
-      });
-
-      ws.on('error', (err) => {
-        console.error(`[LiveTranscription] Deepgram WS error for ${username}:`, err.message);
-      });
-
-      ws.on('close', (code, reason) => {
-        console.log(`[LiveTranscription] Deepgram stream closed for ${username}: ${code} ${reason}`);
-        this.connections.delete(userId);
-        this.clearKeepAliveTimer(userId);
-      });
-    });
+    const result = this.render();
+    this.dispose();
+    return result;
   }
 
-  // --- Deepgram KeepAlive management ---
-  // Deepgram closes the WS if it receives no audio data within ~12s.
-  // We send a KeepAlive JSON message every 8s of silence to prevent that.
-
-  private static KEEPALIVE_INTERVAL_MS = 8000;
-
-  private startKeepAliveTimer(userId: string, ws: WebSocket): void {
-    this.clearKeepAliveTimer(userId);
-    const timer = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(JSON.stringify({ type: 'KeepAlive' }));
-        } catch {}
-      } else {
-        this.clearKeepAliveTimer(userId);
-      }
-    }, LiveTranscriptionService.KEEPALIVE_INTERVAL_MS);
-    this.keepAliveTimers.set(userId, timer);
-  }
-
-  private resetKeepAliveTimer(userId: string, ws: WebSocket): void {
-    // Restart the timer — we just sent audio so the next keepalive
-    // should be KEEPALIVE_INTERVAL_MS from now, not from the last reset.
-    this.startKeepAliveTimer(userId, ws);
-  }
-
-  private clearKeepAliveTimer(userId: string): void {
-    const timer = this.keepAliveTimers.get(userId);
-    if (timer) {
-      clearInterval(timer);
-      this.keepAliveTimers.delete(userId);
+  /** Drop all sockets, text and speaker mappings. */
+  dispose(): void {
+    this.finished = true;
+    for (const channel of this.channels.values()) {
+      clearTimeout(channel.retry);
+      channel.queue.length = 0;
     }
+    for (const stream of this.streams) {
+      stream.discarded = true;
+      stream.closing = true;
+      stream.ws.terminate();
+    }
+    this.channels.clear();
+    this.segments = [];
   }
 
-  private startFlushTimer(): void {
-    if (this.flushTimer) return;
-    this.flushTimer = setInterval(() => {
-      this.flush().catch((err) => {
-        console.error('[LiveTranscription] Flush error:', err);
-      });
-    }, LiveTranscriptionService.FLUSH_INTERVAL_MS);
-  }
-
-  private async flush(): Promise<void> {
-    if (this.buffer.length === 0) return;
-
-    const items = this.buffer.splice(0);
-
-    // Group consecutive lines by same speaker
+  private render(): FinishedTranscript {
+    const ordered = [...this.segments].sort((a, b) => a.at - b.at);
+    const speakers = [...new Set(ordered.map((s) => s.speaker))];
+    for (let i = speakers.length - 1; i > 0; i--) {
+      const j = randomInt(i + 1);
+      [speakers[i], speakers[j]] = [speakers[j], speakers[i]];
+    }
     const lines: string[] = [];
-    let lastUser = '';
-    for (const item of items) {
-      if (item.username !== lastUser) {
-        lines.push(`**${item.username}:** ${item.text}`);
-        lastUser = item.username;
+    let last = -1;
+    for (const segment of ordered) {
+      if (segment.speaker === last) {
+        lines[lines.length - 1] += ` ${segment.text}`;
       } else {
-        // Append to last line
-        lines[lines.length - 1] += ` ${item.text}`;
+        lines.push(`${letter(speakers.indexOf(segment.speaker))}: ${segment.text}`);
+        last = segment.speaker;
       }
     }
+    const words = ordered.reduce((n, s) => n + s.text.split(/\s+/).length, 0);
+    return { text: lines.join('\n'), words, speakers: speakers.length, gaps: this.gaps };
+  }
 
-    // Split into Discord-safe messages
-    let message = '';
-    for (const line of lines) {
-      if (message.length + line.length + 1 > LiveTranscriptionService.MAX_MESSAGE_LENGTH) {
-        if (message) {
-          await this.postToChannel(message);
-          message = '';
-        }
-      }
-      message += (message ? '\n' : '') + line;
+  private closeWhenSent(channel: Channel): void {
+    channel.ending = true;
+    if (!channel.stream) {
+      if (channel.queue.length === 0) return;
+      clearTimeout(channel.retry);
+      channel.retry = undefined;
+      this.open(channel);
+      return;
     }
-    if (message) {
-      await this.postToChannel(message);
+    // While it is still connecting, the open handler sends the queue and closes.
+    if (channel.stream.ws.readyState === WebSocket.OPEN) {
+      const stream = channel.stream;
+      channel.stream = null;
+      this.requestClose(stream);
     }
   }
 
-  private async postToChannel(content: string): Promise<void> {
+  private requestClose(stream: Stream): void {
+    stream.closing = true;
+    clearInterval(stream.keepAlive);
+    clearTimeout(stream.quiet);
+    // Deepgram finishes the audio it has, sends the results and closes.
+    stream.ws.send(JSON.stringify({ type: 'CloseStream' }));
+  }
+
+  private transmit(stream: Stream, pcm: Buffer, at: number): void {
+    if (at - stream.lastAudioAt > 200) stream.bursts.push({ streamMs: stream.sentMs, wallMs: at });
+    stream.lastAudioAt = at;
+    stream.sentMs += pcm.length / PCM_BYTES_PER_MS;
+    stream.ws.send(pcm);
+    clearTimeout(stream.quiet);
+    stream.quiet = setTimeout(() => this.control(stream, 'Finalize'), QUIET_MS);
+  }
+
+  private control(stream: Stream, type: 'Finalize' | 'KeepAlive'): void {
+    if (!stream.closing && stream.ws.readyState === WebSocket.OPEN) stream.ws.send(JSON.stringify({ type }));
+  }
+
+  private open(channel: Channel): void {
+    const url = buildDeepgramUrl(this.options.host);
+    const headers = { Authorization: `Token ${this.options.apiKey}` };
+    const ws = this.options.connect?.(url, headers)
+      ?? new WebSocket(url, { headers, handshakeTimeout: CONNECT_TIMEOUT_MS });
+
+    const stream: Stream = {
+      ws,
+      speaker: channel.speaker,
+      closing: false,
+      discarded: false,
+      sentMs: 0,
+      bursts: [],
+      lastAudioAt: 0,
+      closed: new Promise((resolve) => ws.once('close', () => resolve())),
+    };
+    channel.stream = stream;
+    this.streams.add(stream);
+
+    ws.on('open', () => {
+      if (stream.discarded) return;
+      channel.failures = 0;
+      log('deepgram.open', { streams: this.streams.size });
+      for (const { pcm, at } of channel.queue) this.transmit(stream, pcm, at);
+      channel.queue = [];
+      channel.queuedMs = 0;
+      stream.keepAlive = setInterval(() => this.control(stream, 'KeepAlive'), KEEPALIVE_MS);
+      if (channel.ending) this.closeWhenSent(channel);
+    });
+
+    ws.on('message', (data) => this.receive(stream, data));
+
+    // The message can only hold the handshake status, so take the number alone.
+    ws.on('error', (err) => {
+      if (stream.discarded) return;
+      log('deepgram.error', { code: /response: (\d{3})$/.exec(err.message)?.[1] ?? errorCode(err) });
+    });
+
+    ws.on('close', (code) => {
+      clearInterval(stream.keepAlive);
+      clearTimeout(stream.quiet);
+      this.streams.delete(stream);
+      if (channel.stream === stream) channel.stream = null;
+      if (stream.discarded) return;
+      log('deepgram.close', { code, expected: stream.closing, streams: this.streams.size });
+      if (!stream.closing) this.recover(channel, stream);
+    });
+  }
+
+  /** A socket failed or dropped. Queued audio waits for the next one. */
+  private recover(channel: Channel, stream: Stream): void {
+    channel.failures++;
+    if (stream.sentMs > 0 || this.finished) this.gaps++;
+    if (!this.troubled) {
+      this.troubled = true;
+      this.options.onTrouble?.();
+    }
+    if (this.finished) return;
+    const delay = Math.min(500 * 2 ** channel.failures, MAX_BACKOFF_MS);
+    channel.retry = setTimeout(() => {
+      channel.retry = undefined;
+      if (channel.queue.length > 0 && !channel.stream) this.open(channel);
+    }, delay);
+  }
+
+  private receive(stream: Stream, data: WebSocket.RawData): void {
+    if (stream.discarded) return;
     try {
-      await this.textChannel.send(content);
-    } catch (err) {
-      console.error('[LiveTranscription] Failed to post to channel:', err);
+      const msg = JSON.parse(data.toString());
+      if (msg.type !== 'Results' || !msg.is_final) return;
+      const text = msg.channel?.alternatives?.[0]?.transcript?.trim();
+      if (!text) return;
+      const startMs = (msg.start ?? 0) * 1000;
+      const burst = stream.bursts.filter((b) => b.streamMs <= startMs + 1).pop();
+      const at = burst ? burst.wallMs + (startMs - burst.streamMs) : Date.now();
+      this.segments.push({ speaker: stream.speaker, at, text });
+    } catch {
+      // A parse error quotes the payload, so record only that it happened.
+      log('deepgram.bad_message');
     }
   }
+}
 
-  /**
-   * Close a single user's Deepgram WebSocket (e.g. when their opus stream ends).
-   */
-  closeStreamForUser(userId: string): void {
-    this.clearKeepAliveTimer(userId);
-    const ws = this.connections.get(userId);
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(JSON.stringify({ type: 'CloseStream' }));
-      } catch {}
-    }
-    this.connections.delete(userId);
-  }
-
-  /**
-   * Close all Deepgram WebSockets and flush remaining buffer.
-   */
-  async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-
-    if (this.flushTimer) {
-      clearInterval(this.flushTimer);
-      this.flushTimer = null;
-    }
-
-    // Clear all keepalive timers
-    for (const [userId] of this.keepAliveTimers) {
-      this.clearKeepAliveTimer(userId);
-    }
-
-    // Send close signal to each Deepgram WS
-    for (const [userId, ws] of this.connections) {
-      try {
-        if (ws.readyState === WebSocket.OPEN) {
-          // Deepgram expects a JSON close message
-          ws.send(JSON.stringify({ type: 'CloseStream' }));
-        }
-      } catch {}
-    }
-
-    // Wait a moment for final results to come in
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-
-    // Flush remaining buffer
-    await this.flush();
-
-    // Force close any remaining connections
-    for (const [userId, ws] of this.connections) {
-      try {
-        ws.close();
-      } catch {}
-    }
-    this.connections.clear();
-
-    console.log('[LiveTranscription] All streams closed');
-  }
+/** 0 -> A, 25 -> Z, 26 -> AA. */
+function letter(index: number): string {
+  const head = index >= 26 ? letter(Math.floor(index / 26) - 1) : '';
+  return head + String.fromCharCode(65 + (index % 26));
 }

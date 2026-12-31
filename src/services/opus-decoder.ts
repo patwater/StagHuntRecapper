@@ -1,5 +1,6 @@
 import { Transform, TransformCallback } from 'stream';
 import prism from 'prism-media';
+import { errorCode, log } from '../log';
 
 /**
  * Wraps prism-media's Opus decoder as a simple Transform stream.
@@ -11,7 +12,7 @@ import prism from 'prism-media';
  * we subscribe to a user who is ALREADY speaking when the bot joins — Discord
  * delivers a partial/mid-stream first frame that libopus cannot decode. Once
  * the inner decoder is destroyed, every subsequent packet is silently dropped,
- * so the user's entire session (recording AND live transcription) is lost.
+ * so the user's entire session is lost.
  *
  * To prevent that, we isolate the inner prism decoder, swallow its fatal error,
  * and transparently recreate it so only the single bad packet is dropped and
@@ -38,10 +39,10 @@ export class OpusDecodingStream extends Transform {
 
     decoder.on('error', (err: Error) => {
       // prism calls done(err) on a bad packet, which destroys this decoder.
-      // Log and rebuild so the next packet decodes normally. Guard against
+      // Rebuild so the next packet decodes normally. Guard against
       // re-entrancy: only rebuild if this is still the active decoder.
       if (this.decoder === decoder) {
-        console.warn(`[OpusDecoder] Recovered from decode error (recreating decoder): ${err.message}`);
+        log('opus.recovered', { code: errorCode(err) });
         try {
           decoder.removeAllListeners();
           decoder.destroy();
@@ -67,11 +68,15 @@ export class OpusDecodingStream extends Transform {
   }
 
   _flush(callback: TransformCallback): void {
-    try {
-      if (this.decoder && !this.decoder.destroyed) {
-        this.decoder.end();
-      }
-    } catch {}
-    callback();
+    // Wait for the inner decoder's last frames, or they would arrive after EOF.
+    if (!this.decoder || this.decoder.destroyed) return callback();
+    this.decoder.once('end', () => callback());
+    this.decoder.end();
+  }
+
+  _destroy(err: Error | null, callback: (err?: Error | null) => void): void {
+    this.decoder?.removeAllListeners();
+    this.decoder?.destroy();
+    callback(err);
   }
 }
